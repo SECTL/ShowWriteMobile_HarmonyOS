@@ -1,0 +1,910 @@
+import { camera } from '@kit.CameraKit';
+import { image } from '@kit.ImageKit';
+import { fileIo } from '@kit.CoreFileKit';
+import { abilityAccessCtrl, common, Permissions, Want } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { display } from '@kit.ArkUI';
+import { dataSharePredicates } from '@kit.ArkData';
+import { socket } from '@kit.NetworkKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
+import { util } from '@kit.ArkTS';
+import router from '@ohos.router';
+
+// 二维码配置接口
+interface QRCodeConfig {
+  type: string;
+  ip: string;
+  port: number;
+}
+
+// 设备信息接口
+interface DeviceData {
+  manufacturer: string;
+  model: string;
+}
+
+@Entry
+@Component
+struct Index {
+  private xComponentController: XComponentController = new XComponentController();
+  private surfaceId: string = '';
+  private cameraManager: camera.CameraManager | null = null;
+  private cameraInput: camera.CameraInput | null = null;
+  private previewOutput: camera.PreviewOutput | null = null;
+  private photoOutput: camera.PhotoOutput | null = null;
+  private captureSession: camera.PhotoSession | null = null;
+
+  @State isCameraReady: boolean = false;
+  @State hasPermission: boolean = false;
+  @State windowWidth: number = 0;
+  @State windowHeight: number = 0;
+  private isCameraInitialized: boolean = false; // 摄像头是否已初始化
+  private needReinitCamera: boolean = false; // 是否需要重新初始化摄像头
+
+  // 照片相关状态
+  @State latestPhotoThumbnail: image.PixelMap | null = null;
+  @State photoList: photoAccessHelper.PhotoAsset[] = [];
+  @State sessionPhotoUris: string[] = []; // 当前会话的照片URI列表
+  @State isPhotoPanelVisible: boolean = false;
+
+  // 扫码相关状态
+  @State scannedResult: string = '';
+  @State isScanning: boolean = false;
+
+  // 网络连接相关状态
+  @State isConnected: boolean = false;
+  @State connectionStatus: string = '未连接';
+  @State serverIP: string = '';
+  @State serverPort: number = 0;
+  @State pcDeviceInfo: string = '';
+
+  // TCP Socket
+  private tcpSocket: socket.TCPSocket | null = null;
+  private heartbeatTimer: number = -1;
+
+  async aboutToAppear(): Promise<void> {
+    await this.requestPermissions();
+  }
+
+  aboutToDisappear(): void {
+    // 页面销毁时不释放摄像头，让摄像头保持初始化状态
+    // 这样返回时可以快速重新启动
+    if (this.captureSession) {
+      try {
+        this.captureSession.stop();
+      } catch (err) {
+        console.error('Stop capture session failed: ' + JSON.stringify(err));
+      }
+    }
+  }
+
+  // 页面显示时处理返回的扫码结果
+  onPageShow(): void {
+    // 检查 AppStorage 中的扫码结果
+    const scanResult = AppStorage.get<string>('scanResult');
+    if (scanResult) {
+      console.info('Received scan result: ' + scanResult);
+      // 清空 AppStorage 中的结果
+      AppStorage.setOrCreate<string>('scanResult', '');
+      // 解析二维码并连接设备
+      this.parseQRCodeAndConnect(scanResult);
+    }
+
+    // 检查是否有手动连接的IP和端口
+    const manualIP = AppStorage.get<string>('manualConnectIP');
+    const manualPort = AppStorage.get<number>('manualConnectPort');
+    if (manualIP && manualPort) {
+      console.info(`[Index] Manual connect to ${manualIP}:${manualPort}`);
+      // 清空 AppStorage
+      AppStorage.setOrCreate<string>('manualConnectIP', '');
+      AppStorage.setOrCreate<number>('manualConnectPort', 0);
+      // 直接连接
+      this.serverIP = manualIP;
+      this.serverPort = manualPort;
+      this.connectToServer();
+    }
+
+    // 如果需要重新初始化摄像头（从扫码界面返回）
+    if (this.needReinitCamera && this.surfaceId) {
+      console.info('Re-initializing camera after scan page...');
+      this.needReinitCamera = false;
+      this.initCamera(this.surfaceId);
+      return;
+    }
+
+    // 如果摄像头已初始化但未启动，重新启动
+    if (this.isCameraInitialized && this.captureSession) {
+      try {
+        this.captureSession.start();
+        this.isCameraReady = true;
+        console.info('Camera session restarted');
+      } catch (err) {
+        console.error('Restart camera session failed: ' + JSON.stringify(err));
+        // 如果重启失败，尝试重新初始化
+        if (this.surfaceId) {
+          this.initCamera(this.surfaceId);
+        }
+      }
+    } else if (!this.isCameraInitialized && this.surfaceId) {
+      // 如果摄像头未初始化，重新初始化
+      console.info('Camera not initialized, re-initializing...');
+      this.initCamera(this.surfaceId);
+    }
+  }
+
+  private async requestPermissions(): Promise<void> {
+    const permissions: Permissions[] = [
+      'ohos.permission.CAMERA',
+      'ohos.permission.WRITE_IMAGEVIDEO',
+      'ohos.permission.READ_IMAGEVIDEO'
+    ];
+    const atManager = abilityAccessCtrl.createAtManager();
+    const context = getContext(this) as common.UIAbilityContext;
+    try {
+      const result = await atManager.requestPermissionsFromUser(context, permissions);
+      let allGranted = true;
+      for (let i = 0; i < result.authResults.length; i++) {
+        if (result.authResults[i] !== 0) {
+          console.error(`Permission ${permissions[i]} denied`);
+          allGranted = false;
+        }
+      }
+      if (allGranted) {
+        this.hasPermission = true;
+      }
+    } catch (err) {
+      console.error('Request permissions failed: ' + JSON.stringify(err));
+    }
+  }
+
+  // 选择与目标宽高比最接近的预览Profile
+  private selectBestPreviewProfile(previewProfiles: camera.Profile[], targetRatio: number): camera.Profile {
+    // 优先选择高分辨率的Profile
+    const sortedProfiles = previewProfiles.slice().sort((a, b) => {
+      const aPixels = a.size.width * a.size.height;
+      const bPixels = b.size.width * b.size.height;
+      return bPixels - aPixels; // 降序排列
+    });
+
+    let bestProfile = sortedProfiles[0];
+    let minDiff = Number.MAX_VALUE;
+    for (const profile of sortedProfiles) {
+      const profileRatio = profile.size.width / profile.size.height;
+      const diff = Math.abs(profileRatio - targetRatio);
+      if (diff < minDiff) {
+        minDiff = diff;
+        bestProfile = profile;
+      }
+    }
+    return bestProfile;
+  }
+
+  private async initCamera(surfaceId: string): Promise<void> {
+    if (!this.hasPermission) {
+      console.error('No camera permission');
+      return;
+    }
+    try {
+      this.cameraManager = camera.getCameraManager(getContext(this));
+      if (!this.cameraManager) {
+        console.error('Failed to get camera manager');
+        return;
+      }
+
+      const cameras = this.cameraManager.getSupportedCameras();
+      if (cameras.length === 0) {
+        console.error('No camera found');
+        return;
+      }
+      const cameraDevice = cameras[0];
+      this.cameraInput = this.cameraManager.createCameraInput(cameraDevice);
+      await this.cameraInput.open();
+
+      const outputCapability = this.cameraManager.getSupportedOutputCapability(cameraDevice);
+      const previewProfiles = outputCapability.previewProfiles;
+      if (previewProfiles.length === 0) {
+        console.error('No preview profile found');
+        return;
+      }
+
+      // 打印所有支持的预览分辨率
+      console.info('=== Supported preview profiles ===');
+      for (const profile of previewProfiles) {
+        console.info(`Preview: ${profile.size.width}x${profile.size.height}`);
+      }
+
+      // 选择最佳的预览Profile（根据屏幕宽高比）
+      // 注意：预览分辨率通常是横向的（如1920x1080），需要用屏幕的height/width去匹配预览的width/height
+      const screenRatio = this.windowHeight / this.windowWidth;
+      const bestPreviewProfile = this.selectBestPreviewProfile(previewProfiles, screenRatio);
+      console.info(`Selected preview: ${bestPreviewProfile.size.width}x${bestPreviewProfile.size.height}, screen ratio: ${screenRatio.toFixed(2)}, preview ratio: ${(bestPreviewProfile.size.width / bestPreviewProfile.size.height).toFixed(2)}`);
+
+      const photoProfiles = outputCapability.photoProfiles;
+      if (photoProfiles.length === 0) {
+        console.error('No photo profile found');
+        return;
+      }
+
+      this.previewOutput = this.cameraManager.createPreviewOutput(bestPreviewProfile, surfaceId);
+      this.photoOutput = this.cameraManager.createPhotoOutput(photoProfiles[0]);
+
+      this.photoOutput.on('photoAvailable', (err: BusinessError, photo: camera.Photo): void => {
+        if (err) {
+          console.error('Photo available error: ' + JSON.stringify(err));
+          return;
+        }
+        this.savePhoto(photo);
+      });
+
+      this.captureSession = this.cameraManager.createSession(camera.SceneMode.NORMAL_PHOTO) as camera.PhotoSession;
+      this.captureSession.beginConfig();
+      this.captureSession.addInput(this.cameraInput);
+      this.captureSession.addOutput(this.previewOutput);
+      this.captureSession.addOutput(this.photoOutput);
+      await this.captureSession.commitConfig();
+      await this.captureSession.start();
+
+      this.isCameraReady = true;
+      this.isCameraInitialized = true;
+      console.info('Camera initialized successfully');
+    } catch (err) {
+      console.error('Init camera failed: ' + JSON.stringify(err));
+    }
+  }
+
+  private async savePhoto(photo: camera.Photo): Promise<void> {
+    try {
+      const imageObj = photo.main;
+      const component = await imageObj.getComponent(image.ComponentType.JPEG);
+      const phAccessHelper = photoAccessHelper.getPhotoAccessHelper(getContext(this));
+      const uri = await phAccessHelper.createAsset(photoAccessHelper.PhotoType.IMAGE, 'jpg');
+      const file = fileIo.openSync(uri, fileIo.OpenMode.WRITE_ONLY);
+      fileIo.writeSync(file.fd, component.byteBuffer);
+      fileIo.closeSync(file.fd);
+      imageObj.release();
+
+      console.info('Photo saved to: ' + uri);
+      console.info('Current sessionPhotoUris length: ' + this.sessionPhotoUris.length);
+
+      // 添加到当前会话的照片URI列表
+      this.sessionPhotoUris = [...this.sessionPhotoUris, uri];
+      console.info('After adding, sessionPhotoUris length: ' + this.sessionPhotoUris.length);
+
+      // 如果照片栏已打开，立即重新加载照片列表
+      if (this.isPhotoPanelVisible) {
+        console.info('Photo panel is visible, reloading photo list...');
+        // 立即尝试加载
+        await this.loadPhotoList();
+        // 如果加载失败或结果不完整，进行多次重试
+        const expectedCount = this.sessionPhotoUris.length;
+        if (this.photoList.length < expectedCount) {
+          console.info(`Photo list incomplete: ${this.photoList.length}/${expectedCount}, scheduling retries...`);
+          // 多次重试，间隔时间递增
+          const retryDelays = [500, 1000, 2000, 3000];
+          for (const delay of retryDelays) {
+            setTimeout(async () => {
+              try {
+                await this.loadPhotoList();
+                console.info(`Retry after ${delay}ms: photoList length = ${this.photoList.length}/${expectedCount}`);
+              } catch (err) {
+                console.error(`Retry after ${delay}ms failed: ` + JSON.stringify(err));
+              }
+            }, delay);
+          }
+        }
+      }
+
+      // 直接使用刚保存的照片URI更新缩略图
+      try {
+        console.info('Getting thumbnail for: ' + uri);
+        const fetchOptions: photoAccessHelper.FetchOptions = {
+          fetchColumns: [photoAccessHelper.PhotoKeys.URI],
+          predicates: new dataSharePredicates.DataSharePredicates()
+            .equalTo(photoAccessHelper.PhotoKeys.URI, uri)
+        };
+        const fetchResult = await phAccessHelper.getAssets(fetchOptions);
+        const assets = await fetchResult.getAllObjects();
+        console.info('Found ' + assets.length + ' assets matching URI');
+        if (assets.length > 0) {
+          const thumbnail = await assets[0].getThumbnail({
+            width: 100,
+            height: 100
+          });
+          this.latestPhotoThumbnail = thumbnail;
+          console.info('Thumbnail updated successfully');
+        } else {
+          console.error('No assets found for URI: ' + uri);
+        }
+      } catch (err) {
+        console.error('Update thumbnail failed: ' + JSON.stringify(err));
+      }
+
+      // 如果已连接，发送照片到服务端
+      if (this.isConnected) {
+        await this.sendPhoto(component.byteBuffer);
+      }
+    } catch (err) {
+      console.error('Save photo failed: ' + JSON.stringify(err));
+    }
+  }
+
+  // 加载照片列表（只加载当前会话的照片）
+  private async loadPhotoList(): Promise<void> {
+    try {
+      console.info('loadPhotoList called, sessionPhotoUris: ' + JSON.stringify(this.sessionPhotoUris));
+      if (this.sessionPhotoUris.length === 0) {
+        this.photoList = [];
+        console.info('No session photos to load');
+        return;
+      }
+      const phAccessHelper = photoAccessHelper.getPhotoAccessHelper(getContext(this));
+      // 由于URI查询只支持equalTo，需要逐个查询每个URI
+      console.info('Loading photos for ' + this.sessionPhotoUris.length + ' URIs');
+      const loadedAssets: photoAccessHelper.PhotoAsset[] = [];
+      for (const uri of this.sessionPhotoUris) {
+        try {
+          const predicates = new dataSharePredicates.DataSharePredicates();
+          predicates.equalTo(photoAccessHelper.PhotoKeys.URI, uri);
+          const fetchOptions: photoAccessHelper.FetchOptions = {
+            fetchColumns: [photoAccessHelper.PhotoKeys.URI, photoAccessHelper.PhotoKeys.DISPLAY_NAME, photoAccessHelper.PhotoKeys.DATE_ADDED],
+            predicates: predicates
+          };
+          const fetchResult = await phAccessHelper.getAssets(fetchOptions);
+          console.info('Fetch result for URI ' + uri + ': ' + fetchResult.getCount());
+          if (fetchResult.getCount() > 0) {
+            const assets = await fetchResult.getAllObjects();
+            if (assets.length > 0) {
+              loadedAssets.push(assets[0]);
+              console.info('Loaded asset: ' + JSON.stringify({
+                uri: assets[0].get(photoAccessHelper.PhotoKeys.URI),
+                displayName: assets[0].get(photoAccessHelper.PhotoKeys.DISPLAY_NAME)
+              }));
+            }
+          }
+        } catch (err) {
+          console.error('Failed to load photo for URI ' + uri + ': ' + JSON.stringify(err));
+        }
+      }
+      console.info('Total loaded assets: ' + loadedAssets.length);
+
+      // 按日期降序排序
+      loadedAssets.sort((a, b) => {
+        const dateA = a.get(photoAccessHelper.PhotoKeys.DATE_ADDED) as number;
+        const dateB = b.get(photoAccessHelper.PhotoKeys.DATE_ADDED) as number;
+        return dateB - dateA;
+      });
+
+      this.photoList = loadedAssets;
+      console.info(`Loaded ${loadedAssets.length} session photos`);
+    } catch (err) {
+      console.error('Load photo list failed: ' + JSON.stringify(err));
+      this.photoList = [];
+    }
+  }
+
+  // 加载最新照片的缩略图
+  private async loadLatestPhotoThumbnail(): Promise<void> {
+    try {
+      const phAccessHelper = photoAccessHelper.getPhotoAccessHelper(getContext(this));
+      const fetchOptions: photoAccessHelper.FetchOptions = {
+        fetchColumns: [photoAccessHelper.PhotoKeys.URI, photoAccessHelper.PhotoKeys.DATE_ADDED],
+        predicates: new dataSharePredicates.DataSharePredicates()
+          .orderByDesc('date_added')
+          .limit(1, 0)
+      };
+      const fetchResult = await phAccessHelper.getAssets(fetchOptions);
+      const assets = await fetchResult.getAllObjects();
+
+      if (assets.length > 0) {
+        const latestAsset = assets[0];
+        // 获取缩略图
+        const thumbnail = await latestAsset.getThumbnail({
+          width: 100,
+          height: 100
+        });
+        this.latestPhotoThumbnail = thumbnail;
+      }
+    } catch (err) {
+      console.error('Load thumbnail failed: ' + JSON.stringify(err));
+    }
+  }
+
+  private async takePhoto(): Promise<void> {
+    console.info('takePhoto called');
+    if (!this.photoOutput) {
+      console.error('Photo output is not ready');
+      console.info('isCameraInitialized: ' + this.isCameraInitialized);
+      console.info('cameraManager: ' + (this.cameraManager ? 'exists' : 'null'));
+      console.info('photoOutput: ' + (this.photoOutput ? 'exists' : 'null'));
+      return;
+    }
+    try {
+      console.info('Calling photoOutput.capture()');
+      this.photoOutput.capture();
+      console.info('photoOutput.capture() called successfully');
+    } catch (err) {
+      console.error('Take photo failed: ' + JSON.stringify(err));
+    }
+  }
+
+  private releaseCamera(): void {
+    try {
+      if (this.captureSession) {
+        this.captureSession.stop();
+        this.captureSession.release();
+        this.captureSession = null;
+      }
+      if (this.cameraInput) {
+        this.cameraInput.close();
+        this.cameraInput = null;
+      }
+      if (this.previewOutput) {
+        this.previewOutput.release();
+        this.previewOutput = null;
+      }
+      if (this.photoOutput) {
+        this.photoOutput.release();
+        this.photoOutput = null;
+      }
+      if (this.cameraManager) {
+        this.cameraManager = null;
+      }
+      this.isCameraReady = false;
+      this.isCameraInitialized = false;
+      console.info('Camera released successfully');
+    } catch (err) {
+      console.error('Release camera failed: ' + JSON.stringify(err));
+    }
+  }
+
+  // 开始扫描二维码
+  private async startScan(): Promise<void> {
+    try {
+      // 标记需要重新初始化摄像头（因为扫码界面会接管摄像头）
+      this.needReinitCamera = true;
+      // 跳转到自定义扫码页面
+      await router.pushUrl({
+        url: 'pages/ScanPage'
+      });
+    } catch (err) {
+      console.error('Navigate to ScanPage failed: ' + JSON.stringify(err));
+    }
+  }
+
+  // 解析二维码并连接
+  private async parseQRCodeAndConnect(qrContent: string): Promise<void> {
+    try {
+      const config: QRCodeConfig = JSON.parse(qrContent) as QRCodeConfig;
+      if (config.type === 'lan' && config.ip && config.port) {
+        this.serverIP = config.ip;
+        this.serverPort = config.port;
+        console.info(`Connecting to ${this.serverIP}:${this.serverPort}`);
+        await this.connectToServer();
+      } else {
+        console.error('Invalid QR code format');
+        this.connectionStatus = '二维码格式错误';
+      }
+    } catch (err) {
+      console.error('Parse QR code failed: ' + JSON.stringify(err));
+      this.connectionStatus = '解析二维码失败';
+    }
+  }
+
+  // 连接到服务端
+  private async connectToServer(): Promise<void> {
+    console.info(`[CONNECT] Starting connection to ${this.serverIP}:${this.serverPort}`);
+    try {
+      this.connectionStatus = '连接中...';
+
+      // 创建 TCP Socket
+      this.tcpSocket = socket.constructTCPSocketInstance();
+      console.info('[CONNECT] TCP Socket created');
+
+      // 监听消息
+      this.tcpSocket.on('message', (value: socket.SocketMessageInfo) => {
+        console.info('[CONNECT] Received message from server');
+        this.handleServerMessage(value.message);
+      });
+
+      // 监听连接关闭
+      this.tcpSocket.on('close', () => {
+        console.info('[CONNECT] Connection closed');
+        this.isConnected = false;
+        this.connectionStatus = '连接已断开';
+        this.stopHeartbeat();
+      });
+
+      // 监听错误
+      this.tcpSocket.on('error', (err: BusinessError) => {
+        console.error('[CONNECT] Socket error: ' + JSON.stringify(err));
+        this.isConnected = false;
+        this.connectionStatus = '连接错误';
+        this.stopHeartbeat();
+      });
+
+      // 连接到服务端
+      console.info(`[CONNECT] Calling connect() to ${this.serverIP}:${this.serverPort}`);
+      await this.tcpSocket.connect({
+        address: {
+          address: this.serverIP,
+          port: this.serverPort,
+          family: 1 // IPv4
+        },
+        timeout: 10000
+      });
+
+      console.info('[CONNECT] ✅ TCP connection established');
+      this.connectionStatus = '已连接，握手中...';
+
+      // 开始握手
+      console.info('[CONNECT] Starting handshake...');
+      await this.doHandshake();
+    } catch (err) {
+      console.error('[CONNECT] ❌ Connect failed: ' + JSON.stringify(err));
+      this.connectionStatus = '连接失败';
+      this.isConnected = false;
+    }
+  }
+
+  // ================= 修复点 1：发送文本消息 =================
+  // 发送文本消息
+  private async sendMessage(message: string): Promise<void> {
+    if (!this.tcpSocket) {
+      console.error('[SEND] ❌ Socket is not initialized');
+      return;
+    }
+    console.info(`[SEND] Preparing to send: "${message.trim()}"`);
+    try {
+      // ✅ 修复：使用 encode 方法将字符串转为 Uint8Array (原 encodeInto 缺少参数会导致报错)
+      const encoder = new util.TextEncoder();
+      const data = encoder.encode(message);
+
+      console.info(`[SEND] Encoded data size: ${data.byteLength} bytes`);
+      await this.tcpSocket.send({ data: data });
+      console.info(`[SEND] ✅ Successfully sent: "${message.trim()}"`);
+    } catch (err) {
+      console.error('[SEND] ❌ Send failed: ' + JSON.stringify(err));
+    }
+  }
+
+  // ================= 修复点 2：处理服务端消息 =================
+  // 处理服务端消息
+  private handleServerMessage(data: ArrayBuffer): void {
+    const decoder = new util.TextDecoder('utf-8');
+    // ✅ 修复 ArkTSCheck 类型错误：将 ArrayBuffer 转换为 Uint8Array
+    const message = decoder.decode(new Uint8Array(data));
+
+    console.info(`[RECEIVE] ✅ Received from server: "${message.trim()}"`);
+
+    // 处理握手响应
+    if (message.includes('SWEC_ACK')) {
+      console.info('[RECEIVE] Processing SWEC_ACK, sending SWEC_READY');
+      // 收到 ACK，发送 READY
+      this.sendMessage('SWEC_READY\r\n');
+    } else if (message.includes('SWEC_PCDEVICE')) {
+      console.info('[RECEIVE] Processing SWEC_PCDEVICE');
+      // 收到 PC 设备信息
+      const jsonMatch = message.match(/SWEC_PCDEVICE (\{.*\})/);
+      if (jsonMatch) {
+        this.pcDeviceInfo = jsonMatch[1];
+        console.info('[RECEIVE] PC Device: ' + this.pcDeviceInfo);
+        // 握手完成，启动心跳
+        this.isConnected = true;
+        this.connectionStatus = '已连接';
+        console.info('[RECEIVE] ✅ Handshake completed, starting heartbeat');
+        this.startHeartbeat();
+      }
+    } else if (message.includes('SWEC_PONG')) {
+      // 收到心跳响应
+      console.info('[RECEIVE] Heartbeat PONG received');
+    } else if (message.includes('PHOTO_OK')) {
+      console.info('[RECEIVE] Photo transfer success');
+    } else if (message.includes('PHOTO_ERROR')) {
+      console.error('[RECEIVE] Photo transfer failed');
+    }
+  }
+
+  // 执行握手流程
+  private async doHandshake(): Promise<void> {
+    console.info('[HANDSHAKE] Starting handshake...');
+
+    // 步骤1: 发送 HELLO
+    console.info('[HANDSHAKE] Sending SWEC_HELLO');
+    await this.sendMessage('SWEC_HELLO\r\n');
+    console.info('[HANDSHAKE] ✅ SWEC_HELLO sent');
+
+    // 等待 ACK (在 handleServerMessage 中处理)
+    // 收到 ACK 后发送 READY (在 handleServerMessage 中处理)
+
+    // 等待一小段时间后发送设备信息
+    setTimeout(async () => {
+      // 步骤5: 发送设备信息
+      console.info('[HANDSHAKE] Sending SWEC_DEVICE');
+      const deviceData: DeviceData = {
+        manufacturer: deviceInfo.manufacture || 'Unknown',
+        model: deviceInfo.productModel || 'Unknown'
+      };
+      await this.sendMessage(`SWEC_DEVICE ${JSON.stringify(deviceData)}\r\n`);
+      console.info('[HANDSHAKE] ✅ SWEC_DEVICE sent');
+    }, 500);
+  }
+
+  // 启动心跳
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.isConnected) {
+        this.sendMessage('SWEC_PING\r\n');
+      }
+    }, 15000); // 每15秒发送一次心跳
+  }
+
+  // 停止心跳
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== -1) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = -1;
+    }
+  }
+
+  // 发送照片（二进制模式）
+  private async sendPhoto(photoData: ArrayBuffer): Promise<void> {
+    if (!this.isConnected || !this.tcpSocket) {
+      console.error('Not connected');
+      return;
+    }
+    try {
+      // 步骤10: 发送 PHOTO_BIN 指令
+      await this.sendMessage('PHOTO_BIN\r\n');
+
+      // 步骤11: 发送 4 字节大端序长度
+      const dataLength = photoData.byteLength;
+      const lengthBuffer = new ArrayBuffer(4);
+      const lengthView = new DataView(lengthBuffer);
+      lengthView.setUint32(0, dataLength, false); // 大端序
+      await this.tcpSocket.send({ data: new Uint8Array(lengthBuffer) });
+
+      // 步骤12: 发送二进制图片数据
+      await this.tcpSocket.send({ data: new Uint8Array(photoData) });
+
+      console.info(`Photo sent: ${dataLength} bytes`);
+    } catch (err) {
+      console.error('Send photo failed: ' + JSON.stringify(err));
+    }
+  }
+
+  // 断开连接
+  private async disconnect(): Promise<void> {
+    this.stopHeartbeat();
+    if (this.tcpSocket) {
+      try {
+        await this.tcpSocket.close();
+      } catch (err) {
+        console.error('Close socket failed: ' + JSON.stringify(err));
+      }
+      this.tcpSocket = null;
+    }
+    this.isConnected = false;
+    this.connectionStatus = '未连接';
+  }
+
+  build() {
+    Stack() {
+      if (this.hasPermission) {
+        XComponent({
+          id: 'cameraPreview',
+          type: XComponentType.SURFACE,
+          controller: this.xComponentController
+        })
+          .onLoad(() => {
+            this.surfaceId = this.xComponentController.getXComponentSurfaceId();
+            // 如果还没有获取到窗口尺寸，使用默认值
+            if (this.windowWidth === 0 || this.windowHeight === 0) {
+              // 使用常见的屏幕比例 9:16 作为默认值
+              this.windowWidth = 1080;
+              this.windowHeight = 1920;
+            }
+            this.initCamera(this.surfaceId);
+          })
+          .onAreaChange((oldValue: Area, newValue: Area) => {
+            // 获取实际显示区域的尺寸
+            this.windowWidth = Number(newValue.width);
+            this.windowHeight = Number(newValue.height);
+            console.info(`XComponent area changed: ${this.windowWidth}x${this.windowHeight}`);
+          })
+          .width('100%')
+          .height('100%')
+      } else {
+        Column() {
+          Text('需要摄像头权限才能使用此功能')
+            .fontColor(Color.White)
+            .fontSize(16)
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor(Color.Black)
+      }
+
+      // 底部控制栏
+      Column() {
+        Blank()
+        Row() {
+          // 占位，让拍照按钮居中
+          Column()
+            .width(50)
+            .height(50)
+
+          // 拍照按钮（居中）
+          Button() {
+            Circle()
+              .width(68)
+              .height(68)
+              .fill(Color.White)
+          }
+          .width(80)
+          .height(80)
+          .backgroundColor(Color.Transparent)
+          .borderWidth(4)
+          .borderColor(Color.White)
+          .borderRadius(40)
+          .onClick(() => {
+            this.takePhoto();
+          })
+
+          // 照片按钮（右侧）
+          Button() {
+            if (this.latestPhotoThumbnail) {
+              Image(this.latestPhotoThumbnail)
+                .width(44)
+                .height(44)
+                .borderRadius(22)
+                .objectFit(ImageFit.Cover)
+            } else {
+              Circle()
+                .width(44)
+                .height(44)
+                .fill(Color.Black)
+            }
+          }
+          .width(50)
+          .height(50)
+          .backgroundColor('#404040')
+          .borderWidth(2)
+          .borderColor(Color.White)
+          .borderRadius(25)
+          .onClick(async () => {
+            this.isPhotoPanelVisible = !this.isPhotoPanelVisible;
+            if (this.isPhotoPanelVisible) {
+              await this.loadPhotoList();
+            }
+          })
+        }
+        .width('100%')
+        .height(120)
+        .justifyContent(FlexAlign.SpaceBetween)
+        .alignItems(VerticalAlign.Center)
+        .padding({ left: 20, right: 20 })
+        .backgroundColor('#80000000')
+      }
+      .width('100%')
+      .height('100%')
+
+      // 右上角连接设备按钮
+      Button({ type: ButtonType.Circle }) {
+        // 链接图标（使用 SymbolGlyph）
+        SymbolGlyph($r('sys.symbol.link'))
+          .fontSize(22)
+          .fontColor([Color.White])
+      }
+      .width(44)
+      .height(44)
+      .backgroundColor(this.isConnected ? '#4CAF50' : '#404040')
+      .position({ x: '100%', y: 0 })
+      .translate({ x: -54, y: 10 })
+      .onClick(() => {
+        if (this.isConnected) {
+          // 已连接，点击断开
+          this.disconnect();
+        } else {
+          // 未连接，开始扫码
+          this.startScan();
+        }
+      })
+
+      // 照片栏悬浮窗
+      if (this.isPhotoPanelVisible) {
+        Row() {
+          // 点击左侧空白区域关闭
+          Column()
+            .width('30%')
+            .height('100%')
+            .onClick(() => {
+              this.isPhotoPanelVisible = false;
+            })
+
+          // 照片栏
+          Stack() {
+            Column() {
+              // 照片列表
+              if (this.photoList.length > 0) {
+                Grid() {
+                  ForEach(this.photoList, (photoAsset: photoAccessHelper.PhotoAsset) => {
+                    GridItem() {
+                      Image(photoAsset.uri)
+                        .width('100%')
+                        .height('100%')
+                        .objectFit(ImageFit.Cover)
+                        .borderRadius(12)
+                    }
+                    .width('100%')
+                    .height(150)
+                    .onClick(async () => {
+                      // 使用系统应用打开图片
+                      try {
+                        const context = getContext(this) as common.UIAbilityContext;
+                        const want: Want = {
+                          action: 'ohos.want.action.viewData',
+                          uri: photoAsset.uri,
+                          type: 'image/*'
+                        };
+                        context.startAbility(want);
+                      } catch (err) {
+                        console.error('Open image failed: ' + JSON.stringify(err));
+                      }
+                    })
+                  }, (photoAsset: photoAccessHelper.PhotoAsset) => photoAsset.uri)
+                }
+                .columnsTemplate('1fr 1fr')
+                .rowsGap(2)
+                .columnsGap(5)
+                .width('100%')
+                .height('100%')
+                .padding(5)
+              } else {
+                Text('暂无照片')
+                  .fontColor('#808080')
+                  .fontSize(16)
+                  .width('100%')
+                  .height('100%')
+                  .textAlign(TextAlign.Center)
+              }
+            }
+            .width('100%')
+            .height('100%')
+
+            // 关闭按钮（右下角）
+            Button({ type: ButtonType.Circle }) {
+              Text('×')
+                .fontColor(Color.White)
+                .fontSize(24)
+            }
+            .width(50)
+            .height(50)
+            .backgroundColor('#404040')
+            .shadow({
+              radius: 10,
+              color: '#80000000',
+              offsetX: 2,
+              offsetY: 2
+            })
+            .position({ x: '100%', y: '100%' })
+            .translate({ x: -70, y: -70 })
+            .onClick(() => {
+              this.isPhotoPanelVisible = false;
+            })
+          }
+          .width('70%')
+          .height('100%')
+          .backgroundColor('#1a1a1a')
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#40000000')
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+}

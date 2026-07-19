@@ -1,0 +1,32 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "module description"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "description"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "label"
+    },
+    {
+      "name": "camera_reason",
+      "value": "Used for taking photos"
+    },
+    {
+      "name": "internet_reason",
+      "value": "Used for network communication"
+    },
+    {
+      "name": "write_imagevideo_reason",
+      "value": "Used for saving photos to album"
+    },
+    {
+      "name": "read_imagevideo_reason",
+      "value": "Used for reading photos from album"
+    }
+  ]
+}
