@@ -235,9 +235,12 @@ struct Index {
       const component = await imageObj.getComponent(image.ComponentType.JPEG);
       const phAccessHelper = photoAccessHelper.getPhotoAccessHelper(getContext(this));
       const uri = await phAccessHelper.createAsset(photoAccessHelper.PhotoType.IMAGE, 'jpg');
-      const file = fileIo.openSync(uri, fileIo.OpenMode.WRITE_ONLY);
-      fileIo.writeSync(file.fd, component.byteBuffer);
-      fileIo.closeSync(file.fd);
+      const file: fileIo.File = await fileIo.open(uri, fileIo.OpenMode.WRITE_ONLY);
+      try {
+        await fileIo.write(file.fd, component.byteBuffer);
+      } finally {
+        await fileIo.close(file);
+      }
       imageObj.release();
 
       this.sessionPhotoUris = [...this.sessionPhotoUris, uri];
